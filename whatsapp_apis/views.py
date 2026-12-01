@@ -18,6 +18,7 @@ import csv
 import io
 import json
 import re
+import math
 from django.http import StreamingHttpResponse, JsonResponse
 from openai import OpenAI
 from UnderdogCrew.settings import OPEN_AI_KEY
@@ -1100,9 +1101,29 @@ class CustomersChatLogs(APIView):
 
 
 class UniqueChatList(APIView):
+    DEFAULT_LIMIT = 20
+    MAX_LIMIT = 100
+
+    @staticmethod
+    def _read_non_negative_int(params, key):
+        raw = params.get(key)
+        if raw in (None, ""):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"'{key}' must be an integer")
+        if value < 0:
+            raise ValueError(f"'{key}' must be zero or a positive integer")
+        return value
 
     @swagger_auto_schema(
-        operation_description="Get the latest message for each unique user number, including customer names. Each chat includes is_within_24_hours: true when the latest message is within the last 24 hours, otherwise false.",
+        operation_description=(
+            "Get the latest message for each unique user number, including customer names. "
+            "Each chat includes is_within_24_hours: true when the latest message is within the last 24 hours, otherwise false. "
+            "Pagination is opt-in: pass page and/or limit (or skip) to receive one page plus a pagination object; "
+            "without them the full list is returned, as before."
+        ),
         manual_parameters=[
             openapi.Parameter(
                 'Authorization',
@@ -1117,7 +1138,35 @@ class UniqueChatList(APIView):
                 description="Searched text based on name",
                 type=openapi.TYPE_STRING,
                 required=False
-            )
+            ),
+            openapi.Parameter(
+                'number',
+                openapi.IN_QUERY,
+                description="Return only the conversation for this phone number (10-digit or with 91 prefix)",
+                type=openapi.TYPE_STRING,
+                required=False
+            ),
+            openapi.Parameter(
+                'page',
+                openapi.IN_QUERY,
+                description="Page number, starting at 1 (enables pagination)",
+                type=openapi.TYPE_INTEGER,
+                required=False
+            ),
+            openapi.Parameter(
+                'limit',
+                openapi.IN_QUERY,
+                description="Conversations per page, default 20, max 100 (enables pagination)",
+                type=openapi.TYPE_INTEGER,
+                required=False
+            ),
+            openapi.Parameter(
+                'skip',
+                openapi.IN_QUERY,
+                description="Number of conversations to skip; overrides page when given (enables pagination)",
+                type=openapi.TYPE_INTEGER,
+                required=False
+            ),
         ],
         responses={
             200: openapi.Response('Success', openapi.Schema(
@@ -1128,9 +1177,23 @@ class UniqueChatList(APIView):
                     'chat_list': openapi.Schema(
                         type=openapi.TYPE_ARRAY,
                         items=openapi.Schema(type=openapi.TYPE_OBJECT)
-                    )
+                    ),
+                    'pagination': openapi.Schema(
+                        type=openapi.TYPE_OBJECT,
+                        description="Present only when pagination is requested",
+                        properties={
+                            'page': openapi.Schema(type=openapi.TYPE_INTEGER),
+                            'limit': openapi.Schema(type=openapi.TYPE_INTEGER),
+                            'skip': openapi.Schema(type=openapi.TYPE_INTEGER),
+                            'total': openapi.Schema(type=openapi.TYPE_INTEGER),
+                            'total_pages': openapi.Schema(type=openapi.TYPE_INTEGER),
+                            'has_next': openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                            'has_previous': openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                        }
+                    ),
                 }
             )),
+            400: 'Invalid pagination parameters',
             401: 'Unauthorized',
             500: 'Internal Server Error'
         }
@@ -1151,15 +1214,29 @@ class UniqueChatList(APIView):
                 return JsonResponse({"message": "Invalid token or user information could not be retrieved"}, status=401)
 
             user_id = user_info['user_id']
-            print(f"user_id: {user_id}")
-            
+
+            # Pagination (opt-in so existing API consumers keep getting the full list)
+            params = request.query_params
+            try:
+                page_param = self._read_non_negative_int(params, 'page')
+                limit_param = self._read_non_negative_int(params, 'limit')
+                skip_param = self._read_non_negative_int(params, 'skip')
+            except ValueError as e:
+                return JsonResponse({'status': 'error', 'message': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+            paginate = any(v is not None for v in (page_param, limit_param, skip_param))
+            limit = min(limit_param or self.DEFAULT_LIMIT, self.MAX_LIMIT)
+            if skip_param is not None:
+                skip = skip_param
+                page = skip // limit + 1
+            else:
+                page = max(page_param or 1, 1)
+                skip = (page - 1) * limit
+
             # Get current time in Asia/Kolkata timezone
             kolkata_tz = pytz.timezone('Asia/Kolkata')
             current_time = datetime.now(kolkata_tz)
             twenty_four_hours_ago = current_time - timedelta(hours=24)
-
-            print(f"twenty_four_hours_ago: {twenty_four_hours_ago}")
-            print(f"current_time: {current_time}")
 
             match_query = {
                 "user_id": user_id,
@@ -1168,8 +1245,11 @@ class UniqueChatList(APIView):
                 }
             }
 
-            # Aggregation Query to Get Unique Numbers with Latest Messages and Join with Customers
-            search_text = request.query_params.get('search', '').strip()
+            number_filter = "".join(ch for ch in params.get('number', '') if ch.isdigit())[-10:]
+            if number_filter:
+                match_query["number"] = f"91{number_filter}"
+
+            search_text = params.get('search', '').strip()
 
             customer_match = {
                 "$expr": {
@@ -1181,27 +1261,12 @@ class UniqueChatList(APIView):
                 }
             }
             if search_text:
-                customer_match["name"] = {"$regex": search_text, "$options": "i"}
+                customer_match["name"] = {"$regex": re.escape(search_text), "$options": "i"}
 
+            # Filter and group message logs first, then join customers once per
+            # conversation (instead of once per message log).
             pipeline = [
-                # Match customers whether number is stored as 10 digits, 91-prefix, +91, string, or int
-                {"$lookup": {
-                    "from": "customers",
-                    "let": {
-                        "phone_digits": _last_10_digits_expr("$number")
-                    },
-                    "pipeline": [
-                        {"$match": customer_match},
-                        {"$project": {"name": 1}},
-                        {"$limit": 1},
-                    ],
-                    "as": "customer_info"
-                }},
-                # Only keep messages that have matching customers if searching
-                {"$match": {
-                    **match_query,
-                    **({'customer_info': {'$ne': []}} if search_text else {})
-                }},
+                {"$match": match_query},
                 {"$sort": {"updated_at": -1}},
                 {"$group": {
                     "_id": "$number",
@@ -1213,15 +1278,35 @@ class UniqueChatList(APIView):
                     "delivered_at": {"$first": "$delivered_at"},
                     "failed_at": {"$first": "$failed_at"},
                     "stored_msg_type": {"$first": "$msg_type"},
-                    "customer_info": {"$first": "$customer_info"}
                 }},
+                # Match customers whether number is stored as 10 digits, 91-prefix, +91, string, or int
+                {"$lookup": {
+                    "from": "customers",
+                    "let": {
+                        "phone_digits": _last_10_digits_expr("$_id")
+                    },
+                    "pipeline": [
+                        {"$match": customer_match},
+                        {"$project": {"name": 1}},
+                        {"$limit": 1},
+                    ],
+                    "as": "customer_info"
+                }},
+            ]
+            if search_text:
+                # Only keep conversations that have matching customers when searching
+                pipeline.append({"$match": {"customer_info": {"$ne": []}}})
+
+            # _id as tie-breaker keeps page boundaries stable
+            pipeline.append({"$sort": {"last_message_time": -1, "_id": 1}})
+
+            page_stages = [
                 {"$unwind": {
                     "path": "$customer_info",
                     "preserveNullAndEmptyArrays": True
                 }},
                 {"$project": {
                     "customer_name": {"$ifNull": ["$customer_info.name", ""]},
-                    "profile_name": {"$ifNull": ["$customer_info.name", "$_id"]},
                     "last_message": 1,
                     "last_message_time": 1,
                     "message_status": 1,
@@ -1246,71 +1331,88 @@ class UniqueChatList(APIView):
                         "$gte": ["$last_message_time", twenty_four_hours_ago]
                     }
                 }},
-                {"$sort": {"last_message_time": -1}}
             ]
 
-            chat_list_data = db.aggregate(collection_name="whatsapp_message_logs", pipeline=pipeline)
-            chat_list = []
-            
-            # Add timezone conversion
-            ist_timezone = pytz.timezone('Asia/Kolkata')
+            if paginate:
+                pipeline.append({"$facet": {
+                    "data": [{"$skip": skip}, {"$limit": limit}, *page_stages],
+                    "total": [{"$count": "count"}],
+                }})
+                facet_result = db.aggregate(collection_name="whatsapp_message_logs", pipeline=pipeline)
+                facet = facet_result[0] if facet_result else {}
+                chat_list_data = facet.get("data", [])
+                total_rows = facet.get("total") or []
+                total = total_rows[0]["count"] if total_rows else 0
+            else:
+                pipeline.extend(page_stages)
+                chat_list_data = db.aggregate(collection_name="whatsapp_message_logs", pipeline=pipeline)
+                total = len(chat_list_data)
 
+            chat_list = []
             for chat in chat_list_data:
                 msg_type = chat.get("msg_type", 2)
+                number = chat.get("_id")[2:] if chat.get("_id") else ""
                 customer_name = chat.get("customer_name") or ""
                 if not isinstance(customer_name, str):
                     customer_name = str(customer_name)
                 customer_name = customer_name.strip()
                 if customer_name in ("nan", "NaN"):
                     customer_name = ""
-                profile_name = customer_name or chat.get("profile_name", "Unknown")
-                
-                # Convert last_message_time to IST (naive, no +05:30 offset in JSON)
-                last_message_time = chat.get("last_message_time")
-                # if last_message_time:
-                #     if not last_message_time.tzinfo:
-                #         # If timestamp is naive, assume it's UTC
-                #         last_message_time = pytz.utc.localize(last_message_time)
-                #     # Convert to IST, then drop tzinfo so JSON shows wall-clock IST only
-                #     last_message_time = last_message_time.astimezone(ist_timezone).replace(tzinfo=None)
+                # Fall back to the phone number so every grouped conversation is
+                # returned (keeps page sizes and totals consistent).
+                profile_name = customer_name or chat.get("_id") or "Unknown"
 
-                
+                last_message_time = chat.get("last_message_time")
                 changed_date = format_date(date_str=last_message_time)
 
-                
-                if profile_name is None or profile_name == "nan" or profile_name == "NaN" or profile_name == "":
-                    pass
-                else:
-                    chat_list.append({
-                        "number": chat.get("_id")[2:] if chat.get("_id") else "",
-                        "customer_name": customer_name or profile_name,
-                        "profile_name": profile_name,
-                        "last_message": chat.get("last_message", ""),
-                        "last_message_time": last_message_time,
-                        "date": changed_date,
-                        "status": chat.get("message_status", ""),
-                        "template_name": chat.get("template_name", ""),
-                        "sent_at": chat.get("sent_at"),
-                        "delivered_at": chat.get("delivered_at"),
-                        "unread_count": 0 if msg_type == 1 else 1,
-                        "failed_at": chat.get("failed_at"),
-                        "msg_type": chat.get("msg_type", 2),  # Default to 2 if not found
-                        "is_within_24_hours": bool(chat.get("is_within_24_hours", False)),
-                        "attachment_url": chat.get("attachment_url", "")
-                    })
+                chat_list.append({
+                    "number": number,
+                    "customer_name": profile_name,
+                    "profile_name": profile_name,
+                    "last_message": chat.get("last_message", ""),
+                    "last_message_time": last_message_time,
+                    "date": changed_date,
+                    "status": chat.get("message_status", ""),
+                    "template_name": chat.get("template_name", ""),
+                    "sent_at": chat.get("sent_at"),
+                    "delivered_at": chat.get("delivered_at"),
+                    "unread_count": 0 if msg_type == 1 else 1,
+                    "failed_at": chat.get("failed_at"),
+                    "msg_type": chat.get("msg_type", 2),  # Default to 2 if not found
+                    "is_within_24_hours": bool(chat.get("is_within_24_hours", False)),
+                    "attachment_url": chat.get("attachment_url", "")
+                })
 
-            if len(chat_list) > 0:
-                return JsonResponse({
+            pagination = None
+            if paginate:
+                pagination = {
+                    "page": page,
+                    "limit": limit,
+                    "skip": skip,
+                    "total": total,
+                    "total_pages": math.ceil(total / limit) if total else 0,
+                    "has_next": skip + limit < total,
+                    "has_previous": skip > 0,
+                }
+
+            if total > 0:
+                response = {
                     'status': 'success',
                     'message': 'Unique chat list retrieved successfully',
                     'chat_list': chat_list
-                }, status=status.HTTP_200_OK)
+                }
+                if pagination:
+                    response['pagination'] = pagination
+                return JsonResponse(response, status=status.HTTP_200_OK)
             else:
-                return JsonResponse({
+                response = {
                     'status': 'error',
                     'message': 'Unique chat list not found',
                     'chat_list': []
-                }, status=status.HTTP_404_NOT_FOUND)
+                }
+                if pagination:
+                    response['pagination'] = pagination
+                return JsonResponse(response, status=status.HTTP_404_NOT_FOUND)
 
         except Exception as e:
             return JsonResponse({
