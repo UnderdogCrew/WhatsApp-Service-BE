@@ -1121,8 +1121,8 @@ class UniqueChatList(APIView):
         operation_description=(
             "Get the latest message for each unique user number, including customer names. "
             "Each chat includes is_within_24_hours: true when the latest message is within the last 24 hours, otherwise false. "
-            "Pagination is opt-in: pass page and/or limit (or skip) to receive one page plus a pagination object; "
-            "without them the full list is returned, as before."
+            "Results are always paginated. page defaults to 1 and limit defaults to 20 (max 100). "
+            "The response always includes total (matching conversations) and a pagination object so the client can request the next page."
         ),
         manual_parameters=[
             openapi.Parameter(
@@ -1149,21 +1149,21 @@ class UniqueChatList(APIView):
             openapi.Parameter(
                 'page',
                 openapi.IN_QUERY,
-                description="Page number, starting at 1 (enables pagination)",
+                description="Page number, starting at 1. Defaults to 1. Ignored when skip is sent.",
                 type=openapi.TYPE_INTEGER,
                 required=False
             ),
             openapi.Parameter(
                 'limit',
                 openapi.IN_QUERY,
-                description="Conversations per page, default 20, max 100 (enables pagination)",
+                description="Conversations per page. Defaults to 20, maximum 100.",
                 type=openapi.TYPE_INTEGER,
                 required=False
             ),
             openapi.Parameter(
                 'skip',
                 openapi.IN_QUERY,
-                description="Number of conversations to skip; overrides page when given (enables pagination)",
+                description="Number of conversations to skip. When sent, this overrides page.",
                 type=openapi.TYPE_INTEGER,
                 required=False
             ),
@@ -1174,13 +1174,17 @@ class UniqueChatList(APIView):
                 properties={
                     'status': openapi.Schema(type=openapi.TYPE_STRING),
                     'message': openapi.Schema(type=openapi.TYPE_STRING),
+                    'total': openapi.Schema(
+                        type=openapi.TYPE_INTEGER,
+                        description="Total conversations matching the filters, across all pages"
+                    ),
                     'chat_list': openapi.Schema(
                         type=openapi.TYPE_ARRAY,
                         items=openapi.Schema(type=openapi.TYPE_OBJECT)
                     ),
                     'pagination': openapi.Schema(
                         type=openapi.TYPE_OBJECT,
-                        description="Present only when pagination is requested",
+                        description="Page metadata. total matches the top-level total.",
                         properties={
                             'page': openapi.Schema(type=openapi.TYPE_INTEGER),
                             'limit': openapi.Schema(type=openapi.TYPE_INTEGER),
@@ -1215,7 +1219,7 @@ class UniqueChatList(APIView):
 
             user_id = user_info['user_id']
 
-            # Pagination (opt-in so existing API consumers keep getting the full list)
+            # Always paginate. Defaults keep the first page small; total tells the client how many pages exist.
             params = request.query_params
             try:
                 page_param = self._read_non_negative_int(params, 'page')
@@ -1224,7 +1228,6 @@ class UniqueChatList(APIView):
             except ValueError as e:
                 return JsonResponse({'status': 'error', 'message': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
-            paginate = any(v is not None for v in (page_param, limit_param, skip_param))
             limit = min(limit_param or self.DEFAULT_LIMIT, self.MAX_LIMIT)
             if skip_param is not None:
                 skip = skip_param
@@ -1333,20 +1336,15 @@ class UniqueChatList(APIView):
                 }},
             ]
 
-            if paginate:
-                pipeline.append({"$facet": {
-                    "data": [{"$skip": skip}, {"$limit": limit}, *page_stages],
-                    "total": [{"$count": "count"}],
-                }})
-                facet_result = db.aggregate(collection_name="whatsapp_message_logs", pipeline=pipeline)
-                facet = facet_result[0] if facet_result else {}
-                chat_list_data = facet.get("data", [])
-                total_rows = facet.get("total") or []
-                total = total_rows[0]["count"] if total_rows else 0
-            else:
-                pipeline.extend(page_stages)
-                chat_list_data = db.aggregate(collection_name="whatsapp_message_logs", pipeline=pipeline)
-                total = len(chat_list_data)
+            pipeline.append({"$facet": {
+                "data": [{"$skip": skip}, {"$limit": limit}, *page_stages],
+                "total": [{"$count": "count"}],
+            }})
+            facet_result = db.aggregate(collection_name="whatsapp_message_logs", pipeline=pipeline)
+            facet = facet_result[0] if facet_result else {}
+            chat_list_data = facet.get("data", [])
+            total_rows = facet.get("total") or []
+            total = total_rows[0]["count"] if total_rows else 0
 
             chat_list = []
             for chat in chat_list_data:
@@ -1383,36 +1381,32 @@ class UniqueChatList(APIView):
                     "attachment_url": chat.get("attachment_url", "")
                 })
 
-            pagination = None
-            if paginate:
-                pagination = {
-                    "page": page,
-                    "limit": limit,
-                    "skip": skip,
-                    "total": total,
-                    "total_pages": math.ceil(total / limit) if total else 0,
-                    "has_next": skip + limit < total,
-                    "has_previous": skip > 0,
-                }
+            pagination = {
+                "page": page,
+                "limit": limit,
+                "skip": skip,
+                "total": total,
+                "total_pages": math.ceil(total / limit) if total else 0,
+                "has_next": skip + limit < total,
+                "has_previous": skip > 0,
+            }
 
             if total > 0:
-                response = {
+                return JsonResponse({
                     'status': 'success',
                     'message': 'Unique chat list retrieved successfully',
-                    'chat_list': chat_list
-                }
-                if pagination:
-                    response['pagination'] = pagination
-                return JsonResponse(response, status=status.HTTP_200_OK)
-            else:
-                response = {
-                    'status': 'error',
-                    'message': 'Unique chat list not found',
-                    'chat_list': []
-                }
-                if pagination:
-                    response['pagination'] = pagination
-                return JsonResponse(response, status=status.HTTP_404_NOT_FOUND)
+                    'total': total,
+                    'chat_list': chat_list,
+                    'pagination': pagination,
+                }, status=status.HTTP_200_OK)
+
+            return JsonResponse({
+                'status': 'error',
+                'message': 'Unique chat list not found',
+                'total': 0,
+                'chat_list': [],
+                'pagination': pagination,
+            }, status=status.HTTP_404_NOT_FOUND)
 
         except Exception as e:
             return JsonResponse({
