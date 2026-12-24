@@ -38,6 +38,7 @@ from utils.campaigns import (
     message_log_search_clause,
     parse_campaign_log_params,
     recipient_row_fields,
+    should_apply_message_status,
     template_category_from_payload,
 )
 from whatsapp_apis.views import customer_display_name, phone_number_candidates
@@ -1026,21 +1027,29 @@ class FacebookWebhook(APIView):
                     message = "Too many registration attempts were made. Wait until WhatsApp allows another attempt."
                 
 
-                db.update_document(
-                    'whatsapp_message_logs',
-                    {'_id': user['_id']},
-                    {
-                        'message_status': statuses[0]['status'], 
-                        f"{statuses[0]['status']}_at": int(statuses[0]['timestamp']),
-                        "updated_at": datetime.datetime.now(),
+                incoming_status = statuses[0]['status']
+                current_status = user.get('message_status')
+                apply_status = should_apply_message_status(current_status, incoming_status)
+                status_update = {
+                    f"{incoming_status}_at": int(statuses[0]['timestamp']),
+                    "updated_at": datetime.datetime.now(),
+                }
+                if apply_status:
+                    status_update.update({
+                        'message_status': incoming_status,
                         "code": code,
                         "title": title,
                         "error_message": message,
                         "error_data": error_data,
-                    }
+                    })
+                db.update_document(
+                    'whatsapp_message_logs',
+                    {'_id': user['_id']},
+                    status_update,
                 )
-        
-                if statuses[0]['status'] == "failed":
+
+                already_failed = (current_status or "").lower() in ("failed", "error")
+                if incoming_status == "failed" and apply_status and not already_failed:
                     logging.info(f"creating the logs for the failed message and adding back the credit to the user account: {user_info['default_credit'] + user['price']}")
                     db.update_document(
                         'users',

@@ -10,6 +10,18 @@ from pymongo import ReturnDocument
 
 CAMPAIGN_LOG_STATUSES = ("all", "running", "completed", "scheduled")
 CAMPAIGN_LOG_SORTS = ("newest", "oldest", "name", "recipients", "failed")
+CAMPAIGN_SEND_STALE_AFTER = datetime.timedelta(hours=6)
+_MESSAGE_STATUS_RANK = {
+    "": 0,
+    "queued": 0,
+    "accepted": 1,
+    "ok": 1,
+    "sent": 1,
+    "delivered": 2,
+    "read": 3,
+    "failed": 4,
+    "error": 4,
+}
 _SORT_ALIASES = {
     "newest_first": "newest",
     "oldest_first": "oldest",
@@ -105,7 +117,7 @@ def mark_campaign_send_finished(campaign_id):
         MongoDB().update_document(
             "campaigns",
             {"_id": ObjectId(campaign_id)},
-            {"send_finished": True},
+            {"send_finished": True, "status": "completed"},
         )
     except Exception as exc:
         print(f"Failed to mark campaign send finished: {exc}")
@@ -212,6 +224,29 @@ def _percent(count, total):
     return value
 
 
+def campaign_send_is_finished(campaign):
+    if campaign.get("send_finished") or campaign.get("status") == "completed":
+        return True
+    if campaign.get("status") == "scheduled":
+        return False
+    started = _as_utc(campaign.get("sent_at") or campaign.get("created_at"))
+    if started is None:
+        return False
+    return datetime.datetime.now(datetime.timezone.utc) - started >= CAMPAIGN_SEND_STALE_AFTER
+
+
+def should_apply_message_status(current_status, incoming_status):
+    current = (current_status or "").strip().lower()
+    incoming = (incoming_status or "").strip().lower()
+    if not incoming:
+        return False
+    if current in ("failed", "error"):
+        return False
+    if incoming in ("failed", "error"):
+        return current not in ("delivered", "read")
+    return _MESSAGE_STATUS_RANK.get(incoming, 0) >= _MESSAGE_STATUS_RANK.get(current, 0)
+
+
 def campaign_activity_moment(campaign):
     if campaign.get("status") == "scheduled":
         when = campaign.get("scheduled_at_utc") or campaign.get("created_at")
@@ -234,7 +269,6 @@ def build_campaign_row(campaign, stats):
     delivered = int(stats.get("delivered") or 0)
     read = int(stats.get("read") or 0)
     failed = int(stats.get("failed") or 0)
-    pending = max(0, logged - delivered - failed)
     is_scheduled = campaign.get("status") == "scheduled"
     activity_at = _activity_at(campaign)
 
@@ -264,13 +298,12 @@ def build_campaign_row(campaign, stats):
             "logs_label": "Not sent yet",
         }
 
-    if campaign.get("send_finished"):
+    send_finished = campaign_send_is_finished(campaign)
+    if send_finished:
         failed += max(0, recipients - logged)
-
-    if not campaign.get("send_finished") or pending > 0:
-        status = "Running"
-    else:
         status = "Completed"
+    else:
+        status = "Running"
 
     when = campaign.get("sent_at") or campaign.get("created_at")
     return {
