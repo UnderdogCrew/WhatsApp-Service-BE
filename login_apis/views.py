@@ -64,6 +64,8 @@ class SignupView(APIView):
             # Initialize MongoDB connection
             db = MongoDB()
             serializer = SignupSerializer(data=request.data)
+            token = request.headers.get('Authorization')
+            print(token)
             if not serializer.is_valid():
                 return JsonResponse({
                     'message': 'Validation error',
