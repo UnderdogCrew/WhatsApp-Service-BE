@@ -1069,7 +1069,8 @@ class ProfileView(APIView):
     def get(self, request, current_user_id, current_user_email):
         try:
             db = MongoDB()
-            print("token in profile view", request.headers.get('Authorization'))
+            decoded_token = decode_token(request.headers.get('Authorization'))
+            print("decoded_token", decoded_token)
             
             # Get user details
             user = db.find_document('users', {'_id': ObjectId(current_user_id)})
