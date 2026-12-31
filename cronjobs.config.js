@@ -32,6 +32,22 @@ module.exports = {
         NODE_ENV: 'production',
         DJANGO_SETTINGS_MODULE: 'UnderdogCrew.settings',
       }
+    },
+    {
+      name: 'contact-import-worker',
+      script: 'process_contact_imports.py',
+      interpreter: '/opt/python_apis/enve/bin/python3',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '512M',
+      env: {
+        NODE_ENV: 'development',
+        DJANGO_SETTINGS_MODULE: 'UnderdogCrew.settings',
+      },
+      env_production: {
+        NODE_ENV: 'production',
+        DJANGO_SETTINGS_MODULE: 'UnderdogCrew.settings',
+      }
     }
   ]
 };

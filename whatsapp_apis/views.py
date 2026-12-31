@@ -3,9 +3,11 @@ from rest_framework.views import APIView
 from rest_framework.parsers import MultiPartParser, FormParser
 from django.http import JsonResponse, HttpResponse
 from whatsapp_apis.serializers import VerifyBusinessPhoneNumberSerializer, WhatsAppTemplateSerializer, WhatsAppTemplateEditSerializer
+import os
 import sys
 import requests
 from utils.database import MongoDB
+from utils import contact_import
 from utils.auth import token_required, decode_token
 from UnderdogCrew.settings import API_KEY, FACEBOOK_APP_ID, WABA_ID
 from rest_framework import status
@@ -1631,10 +1633,18 @@ class FacebookFileUploadView(APIView):
 
 
 class ContactImportView(APIView):
+    """
+    Import contacts from a CSV (columns: name, number).
+
+    Small files (<= CONTACT_IMPORT_INLINE_MAX_ROWS rows) are processed in the
+    request and return 200 with the final counts. Larger files are queued for
+    the `process_contact_imports.py` worker and return 202 with a `job_id`;
+    poll GET contacts/import/<job_id> for progress.
+    """
     parser_classes = (MultiPartParser, FormParser)
-    
+
     @swagger_auto_schema(
-        operation_description="Import contacts from CSV file",
+        operation_description="Import contacts from CSV file. Large files are processed in the background; poll contacts/import/<job_id>.",
         manual_parameters=[
             openapi.Parameter(
                 'Authorization',
@@ -1652,16 +1662,8 @@ class ContactImportView(APIView):
             ),
         ],
         responses={
-            200: openapi.Response('Success', openapi.Schema(
-                type=openapi.TYPE_OBJECT,
-                properties={
-                    'status': openapi.Schema(type=openapi.TYPE_STRING),
-                    'message': openapi.Schema(type=openapi.TYPE_STRING),
-                    'imported_count': openapi.Schema(type=openapi.TYPE_INTEGER),
-                    'failed_count': openapi.Schema(type=openapi.TYPE_INTEGER),
-                    'errors': openapi.Schema(type=openapi.TYPE_ARRAY, items=openapi.Schema(type=openapi.TYPE_STRING)),
-                }
-            )),
+            200: 'Import completed (small file)',
+            202: 'Import queued (large file); returns job_id',
             400: 'Bad Request',
             401: 'Unauthorized',
             500: 'Internal Server Error'
@@ -1669,6 +1671,7 @@ class ContactImportView(APIView):
     )
     @token_required
     def post(self, request, current_user_id=None, current_user_email=None):
+        file_path = None
         try:
             if 'file' not in request.FILES:
                 return JsonResponse({
@@ -1676,119 +1679,113 @@ class ContactImportView(APIView):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             csv_file = request.FILES['file']
-            if not csv_file.name.endswith('.csv'):
+            if not csv_file.name.lower().endswith('.csv'):
                 return JsonResponse({
                     'message': 'File must be a CSV'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            # Read CSV file
+            # Stream to disk instead of reading the whole file into memory.
+            file_path, approx_rows = contact_import.save_upload(csv_file)
             try:
-                decoded_file = csv_file.read().decode('utf-8')
-            except UnicodeDecodeError:
-                try:
-                    csv_file.seek(0)
-                    decoded_file = csv_file.read().decode('utf-8-sig')
-                except UnicodeDecodeError:
-                    return JsonResponse({
-                        'message': 'Unable to decode CSV file. Please ensure it is UTF-8 encoded.'
-                    }, status=status.HTTP_400_BAD_REQUEST)
-            
-            csv_reader = csv.DictReader(io.StringIO(decoded_file))
-            
-            # Validate CSV headers
-            required_headers = ['name', 'number']
-            if not all(header.lower() in [h.lower() for h in csv_reader.fieldnames] for header in required_headers):
+                contact_import.validate_csv_header(file_path)
+            except contact_import.ImportValidationError as e:
+                os.remove(file_path)
+                return JsonResponse({'message': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+            if approx_rows > contact_import.MAX_ROWS:
+                os.remove(file_path)
                 return JsonResponse({
-                    'message': f'CSV must contain columns: {", ".join(required_headers)}. Found: {", ".join(csv_reader.fieldnames or [])}'
+                    'message': f'CSV has too many rows. Maximum allowed is {contact_import.MAX_ROWS}.'
                 }, status=status.HTTP_400_BAD_REQUEST)
-            
-            db = MongoDB()
-            imported_count = 0
-            failed_count = 0
-            errors = []
 
-            for row_num, row in enumerate(csv_reader, start=2):  # Start from 2 because row 1 is header
-                try:
-                    # Get values with case-insensitive matching
-                    name = None
-                    number = None
-                    for key, value in row.items():
-                        if key.lower() == 'name':
-                            name = str(value).strip() if value else None
-                        elif key.lower() == 'number':
-                            number = str(value).strip() if value else None
-                    
-                    # Validate required fields
-                    if not name or not number:
-                        failed_count += 1
-                        errors.append(f"Row {row_num}: Missing name or number")
-                        continue
+            job = contact_import.create_job(current_user_id, csv_file.name, file_path, approx_rows)
+            job_id = str(job['_id'])
 
-                    # Clean phone number (remove spaces, hyphens, and ensure it starts with 91)
-                    phone_number = ''.join(filter(str.isdigit, str(number)))
-                    
-                    # Validate phone number length
-                    if len(phone_number) < 10:
-                        failed_count += 1
-                        errors.append(f"Row {row_num}: Invalid phone number '{number}' - too short")
-                        continue
-                    
-                    # Add country code if not present
-                    if not phone_number.startswith('+91'):
-                        if len(phone_number) == 10:
-                            phone_number = f"+91{phone_number}"
-                        else:
-                            failed_count += 1
-                            errors.append(f"Row {row_num}: Invalid phone number '{number}' - incorrect format")
-                            continue
+            if approx_rows <= contact_import.INLINE_MAX_ROWS:
+                claimed = contact_import.claim_job(job_id)
+                if claimed:
+                    contact_import.run_job_safely(claimed)
+                    result = contact_import.serialize_job(contact_import.get_job(job_id, current_user_id))
+                    if result['status'] == contact_import.STATUS_FAILED:
+                        return JsonResponse({
+                            'message': result.get('error_message') or 'Import failed',
+                            **result,
+                        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                    return JsonResponse({
+                        'message': (
+                            f"Import completed. {result['imported_count']} contacts imported, "
+                            f"{result['failed_count']} failed."
+                        ),
+                        **result,
+                        'status': 'success',
+                        'job_status': result['status'],
+                        'errors': [f"Row {e['row']}: {e['error']}" for e in result['errors'][:10]],
+                    }, status=status.HTTP_200_OK)
 
-                    # Check if contact already exists
-                    existing_contact = db.find_document('customers', {
-                        'user_id': current_user_id,
-                        'number': phone_number
-                    })
-
-                    if existing_contact:
-                        # Update existing contact
-                        db.update_document(
-                            'customers',
-                            {'_id': existing_contact['_id']},
-                            {
-                                'name': name,
-                                'updated_at': datetime.now(timezone.utc)
-                            }
-                        )
-                    else:
-                        # Create new contact
-                        contact_data = {
-                            'user_id': current_user_id,
-                            'name': name,
-                            'number': phone_number,
-                            'source': 'import',
-                            'tags': "imported",
-                            'status': 1,
-                            'created_at': datetime.now(timezone.utc),
-                            'updated_at': datetime.now(timezone.utc)
-                        }
-                        db.create_document('customers', contact_data)
-
-                    imported_count += 1
-                except Exception as e:
-                    failed_count += 1
-                    errors.append(f"Row {row_num}: {str(e)}")
-
+            contact_import.wake_worker(job_id)
             return JsonResponse({
-                'status': 'success',
-                'message': f'Import completed. {imported_count} contacts imported, {failed_count} failed.',
-                'imported_count': imported_count,
-                'failed_count': failed_count,
-                'errors': errors[:10]  # Limit errors to first 10
-            }, status=status.HTTP_200_OK)
+                'status': 'queued',
+                'message': (
+                    f'Import of ~{approx_rows} contacts started in the background. '
+                    f'Check progress at contacts/import/{job_id}.'
+                ),
+                'job_id': job_id,
+                'total_rows': approx_rows,
+            }, status=status.HTTP_202_ACCEPTED)
 
         except Exception as e:
+            print(f"Contact import error: {type(e).__name__} {e}")
             return JsonResponse({
                 'message': str(e)
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @swagger_auto_schema(
+        operation_description="List the current user's recent contact import jobs",
+        manual_parameters=[
+            openapi.Parameter('Authorization', openapi.IN_HEADER, description="Bearer token",
+                              type=openapi.TYPE_STRING, required=True),
+        ],
+    )
+    @token_required
+    def get(self, request, current_user_id=None, current_user_email=None):
+        try:
+            db = MongoDB()
+            jobs = db.find_documents(
+                contact_import.JOBS_COLLECTION,
+                {'user_id': current_user_id},
+                sort=[('created_at', -1)],
+                limit=20,
+                projection={'errors': {'$slice': 10}},
+            )
+            return JsonResponse({
+                'status': 'success',
+                'jobs': [contact_import.serialize_job(job) for job in jobs],
+            }, status=status.HTTP_200_OK)
+        except Exception as e:
+            return JsonResponse({'message': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class ContactImportStatusView(APIView):
+
+    @swagger_auto_schema(
+        operation_description="Progress / result of a contact import job",
+        manual_parameters=[
+            openapi.Parameter('Authorization', openapi.IN_HEADER, description="Bearer token",
+                              type=openapi.TYPE_STRING, required=True),
+        ],
+    )
+    @token_required
+    def get(self, request, current_user_id=None, current_user_email=None, job_id=None):
+        try:
+            job = contact_import.get_job(job_id, current_user_id)
+            if not job:
+                return JsonResponse({'message': 'Import job not found'}, status=status.HTTP_404_NOT_FOUND)
+            return JsonResponse({
+                'status': 'success',
+                'job': contact_import.serialize_job(job),
+            }, status=status.HTTP_200_OK)
+        except Exception as e:
+            return JsonResponse({'message': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class ContactExportView(APIView):

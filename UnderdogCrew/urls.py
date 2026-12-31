@@ -78,6 +78,7 @@ urlpatterns = [
     path('whatsapp-template-by-id/', whatsapp_apis.WhatsAppTemplateByIdView.as_view(), name='whatsapp-template-by-id'),
     path('customers', whatsapp_apis.CustomersView.as_view(), name='customers'),
     path('contacts/import', whatsapp_apis.ContactImportView.as_view(), name='contact-import'),
+    path('contacts/import/<str:job_id>', whatsapp_apis.ContactImportStatusView.as_view(), name='contact-import-status'),
     path('contacts/export', whatsapp_apis.ContactExportView.as_view(), name='contact-export'),
     path('whatsapp/customers', login_service.CustomerAPIView.as_view(), name='customer'),
     path('whatsapp/customers/detail/', login_service.CustomerDetailAPIView.as_view(), name='customer-detail'),
