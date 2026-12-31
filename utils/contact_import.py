@@ -19,6 +19,7 @@ import csv
 import io
 import os
 import socket
+import threading
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -220,6 +221,68 @@ def wake_worker(job_id):
         print(f"Could not push contact import wake-up to Redis: {exc}")
 
 
+# --------------------------------------------------------------------------- #
+# Worker liveness: lets the API fall back to a thread if no worker is running.
+# --------------------------------------------------------------------------- #
+WORKERS_COLLECTION = "contact_import_workers"
+WORKER_ALIVE_WINDOW = timedelta(seconds=90)
+_worker_name = None
+
+
+def register_worker():
+    """Called once by process_contact_imports.py."""
+    global _worker_name
+    _worker_name = f"{socket.gethostname()}:{os.getpid()}"
+    touch_worker()
+
+
+def touch_worker():
+    if not _worker_name:
+        return
+    try:
+        MongoDB().get_collection(WORKERS_COLLECTION).update_one(
+            {"_id": _worker_name},
+            {"$set": {"heartbeat_at": _now(), "host": socket.gethostname()}},
+            upsert=True,
+        )
+    except Exception as exc:
+        print(f"Could not update contact import worker heartbeat: {exc}")
+
+
+def worker_alive():
+    # Only a worker on this host can read the file this API saved to disk.
+    return MongoDB().get_collection(WORKERS_COLLECTION).find_one({
+        "host": socket.gethostname(),
+        "heartbeat_at": {"$gte": _now() - WORKER_ALIVE_WINDOW},
+    }) is not None
+
+
+def dispatch_job(job_id):
+    """
+    Hand a queued job to the pm2 worker if one is alive on this host,
+    otherwise process it in a background thread of the API process.
+    Returns "worker" or "thread".
+    """
+    try:
+        alive = worker_alive()
+    except Exception as exc:
+        print(f"Could not check contact import worker heartbeat: {exc}")
+        alive = False
+    if alive:
+        wake_worker(job_id)
+        return "worker"
+
+    print(f"No contact import worker alive on {socket.gethostname()}; processing {job_id} in a thread")
+
+    def _run():
+        job = claim_job(job_id)
+        if job:
+            run_job_safely(job)
+
+    threading.Thread(target=_run, name=f"contact-import-{job_id}", daemon=True).start()
+    return "thread"
+
+
 def get_job(job_id, user_id):
     try:
         oid = ObjectId(job_id)
@@ -364,6 +427,7 @@ def process_job(job):
 
     def checkpoint():
         nonlocal batch, pending_errors, stored_errors
+        touch_worker()
         inserted, updated, write_errors = _flush_batch(user_id, batch)
         pending["inserted"] += inserted
         pending["updated"] += updated

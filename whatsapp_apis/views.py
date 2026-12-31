@@ -1722,7 +1722,7 @@ class ContactImportView(APIView):
                         'errors': [f"Row {e['row']}: {e['error']}" for e in result['errors'][:10]],
                     }, status=status.HTTP_200_OK)
 
-            contact_import.wake_worker(job_id)
+            processed_by = contact_import.dispatch_job(job_id)
             return JsonResponse({
                 'status': 'queued',
                 'message': (
@@ -1731,6 +1731,7 @@ class ContactImportView(APIView):
                 ),
                 'job_id': job_id,
                 'total_rows': approx_rows,
+                'processed_by': processed_by,
             }, status=status.HTTP_202_ACCEPTED)
 
         except Exception as e:

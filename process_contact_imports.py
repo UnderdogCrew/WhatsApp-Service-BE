@@ -11,6 +11,8 @@ import traceback
 
 import django
 
+# settings.py reads ./env from the current directory, so always run from the project root.
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "UnderdogCrew.settings")
 django.setup()
 
@@ -31,9 +33,11 @@ def wait_for_wakeup():
 
 def run_worker():
     print("Contact import worker started")
+    contact_import.register_worker()
     contact_import.ensure_indexes()
     while True:
         try:
+            contact_import.touch_worker()
             job = contact_import.claim_next_job()
             if job is None:
                 wait_for_wakeup()

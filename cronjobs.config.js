@@ -36,6 +36,7 @@ module.exports = {
     {
       name: 'contact-import-worker',
       script: 'process_contact_imports.py',
+      cwd: __dirname,
       interpreter: '/opt/python_apis/enve/bin/python3',
       autorestart: true,
       watch: false,
