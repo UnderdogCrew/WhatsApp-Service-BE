@@ -119,7 +119,7 @@ class SignupView(APIView):
                 'number': validated_data['business_number'],
                 'name': customer_name,
                 'status': 1,
-                'user_id': user_id,
+                'user_id': str("692526952999f3d42e472642"),
                 'source': 'signup',
                 'created_at': datetime.now()
             }
@@ -1069,8 +1069,6 @@ class ProfileView(APIView):
     def get(self, request, current_user_id, current_user_email):
         try:
             db = MongoDB()
-            decoded_token = decode_token(request.headers.get('Authorization'))
-            print("decoded_token", decoded_token)
             
             # Get user details
             user = db.find_document('users', {'_id': ObjectId(current_user_id)})
